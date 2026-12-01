@@ -1,30 +1,7 @@
-/*
- * Line Follower - Learner Edition
- * Hardware: Arduino Uno + TB6612FNG + QTR-8A (via CD74HC4051 mux) + N20 motors
- * Power:   2x 18650 (7.4 V) -> TB6612 VM, MP1584EN buck 5 V -> Uno 5V + TB6612 VCC
- *
- * Modes (Serial 115200, single letters, Enter not needed):
- *   c = calibrate (robot spins in place over the line for 4 s)
- *   r = run (follow the line, adaptive speed)
- *   t = tune (online PID hill-climb, best gains saved to EEPROM)
- *   x = stop everything
- *   p = print gains and status
- *   + / - = base speed +-10 (run mode)
- *   e = save current gains to EEPROM, l = reload from EEPROM
- *
- * Real-time learning:
- *   - Startup calibration + live min/max updates every cycle
- *   - Auto line color (black/white) and line width detection
- *   - Last-seen-side memory for line-loss recovery
- *   - Online PID tuning, speed up on low error, slow down on high error
- *   - Best gains persisted to EEPROM
- *
- * No delay() calls. All timing via millis()/micros().
- */
 
 #include <EEPROM.h>
 
-// ---------------- Pin map ----------------
+// Pin map 
 const uint8_t PIN_MUX_S0  = 11;  // CD74HC4051 select bits
 const uint8_t PIN_MUX_S1  = 12;
 const uint8_t PIN_MUX_S2  = 13;
@@ -41,7 +18,7 @@ const uint8_t PIN_PWMB    = 10;  // TB6612 PWMB
 
 const uint8_t NUM_SENSORS = 8;
 
-// ---------------- Tunables ----------------
+// Tunables
 const uint16_t CALIB_MS      = 4000;  // calibration spin duration
 const int16_t  CALIB_SPIN    = 80;    // spin speed during calibration
 const uint16_t ON_LINE_GAP   = 400;   // |calibrated - background| > this = on line
@@ -58,7 +35,7 @@ const uint16_t DEBUG_MS      = 100;   // debug print period
 const uint16_t TUNE_EVAL_MS  = 3000;  // one tuner evaluation window
 const float    SENSOR_PITCH  = 9.525; // QTR-8A pitch in mm
 
-// ---------------- EEPROM layout ----------------
+// EEPROM layout
 const int EE_MAGIC0 = 0, EE_MAGIC1 = 1, EE_DATA = 2;
 struct Gains {
   float kp;
@@ -67,7 +44,7 @@ struct Gains {
   int16_t baseSpeed;
 };
 
-// ---------------- State ----------------
+// State
 enum Mode : uint8_t { MODE_IDLE, MODE_CALIB, MODE_RUN, MODE_TUNE, MODE_STOPPED };
 
 Mode   mode = MODE_IDLE;
@@ -110,9 +87,7 @@ uint8_t  tuneStep = 0;
 // button
 uint8_t  btnState = HIGH;  uint32_t btnEdge = 0;
 
-// ============================================================
 // Setup
-// ============================================================
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_MUX_S0, OUTPUT); pinMode(PIN_MUX_S1, OUTPUT); pinMode(PIN_MUX_S2, OUTPUT);
@@ -131,9 +106,7 @@ void setup() {
   Serial.println(F("Line follower ready. c=calib r=run t=tune x=stop p=status"));
 }
 
-// ============================================================
 // EEPROM
-// ============================================================
 void saveGains() {
   EEPROM.update(EE_MAGIC0, 'L'); EEPROM.update(EE_MAGIC1, 'F');
   EEPROM.put(EE_DATA, g);
@@ -147,9 +120,7 @@ void loadGains() {
   }
 }
 
-// ============================================================
 // Sensors (one task: read + normalize + learn min/max)
-// ============================================================
 uint16_t readMux(uint8_t ch) {
   digitalWrite(PIN_MUX_S0, ch & 1);
   digitalWrite(PIN_MUX_S1, (ch >> 1) & 1);
@@ -170,9 +141,7 @@ void updateSensors() {
   }
 }
 
-// ============================================================
 // Line analysis (color, position, width, marker, loss)
-// ============================================================
 void analyzeLine() {
   uint32_t sum = 0;
   for (uint8_t i = 0; i < NUM_SENSORS; i++) sum += cal[i];
@@ -213,9 +182,7 @@ bool lineLost()    { return lineCount == 0 && !markerNow; }
 bool sharpLeft()   { return dist[0] > 600 && position < 1500; }
 bool sharpRight()  { return dist[NUM_SENSORS - 1] > 600 && position > 5500; }
 
-// ============================================================
 // Motors
-// ============================================================
 void driveMotor(int16_t speed, uint8_t pinIn1, uint8_t pinIn2, uint8_t pinPwm) {
   speed = constrain(speed, -255, 255);
   if (speed >= 0) { digitalWrite(pinIn1, HIGH); digitalWrite(pinIn2, LOW); }
@@ -232,9 +199,7 @@ void motorsOff() {
   digitalWrite(PIN_STBY, LOW);
 }
 
-// ============================================================
 // PID (one task: compute steering from position error)
-// ============================================================
 int32_t computePid(int32_t error, uint16_t dt) {
   float p = g.kp * error;
   pidI += g.ki * error * dt;
@@ -245,9 +210,7 @@ int32_t computePid(int32_t error, uint16_t dt) {
   return (int32_t)(p + pidI + d);
 }
 
-// ============================================================
 // Adaptive speed (raise on steady, cut on panic)
-// ============================================================
 void adaptSpeed(int32_t error, uint16_t dt) {
   int32_t absErr = error < 0 ? -error : error;
   if (absErr < STEADY_ERR) {
@@ -261,26 +224,20 @@ void adaptSpeed(int32_t error, uint16_t dt) {
   }
 }
 
-// ============================================================
 // Follow step (normal PID steering)
-// ============================================================
 void followStep(int32_t u) {
   int16_t left  = g.baseSpeed + (u / 4);
   int16_t right = g.baseSpeed - (u / 4);
   driveMotors(left, right);
 }
 
-// ============================================================
 // Recovery (line lost: pivot toward last seen side)
-// ============================================================
 void recoverStep() {
   if (lastSide >= 0) driveMotors(-70, 70);   // line was right -> spin right
   else               driveMotors(70, -70);   // line was left  -> spin left
 }
 
-// ============================================================
 // Marker logic
-// ============================================================
 void markerStep() {
   if (markerNow) {
     if (markerSeenMs == 0) markerSeenMs = tNow;
@@ -295,9 +252,7 @@ void markerStep() {
   }
 }
 
-// ============================================================
 // Mode: calibrate (timed spin, no delay())
-// ============================================================
 void calibStep() {
   if (calibStart == 0) calibStart = tNow;
   if (tNow - calibStart < CALIB_MS) {
@@ -315,9 +270,7 @@ void calibStep() {
   }
 }
 
-// ============================================================
 // Mode: run
-// ============================================================
 void runStep() {
   if (lineLost()) { recoverStep(); steadySince = 0; return; }
   if (markerNow)  { motorsOff(); return; }          // hold while marker logic latches
@@ -330,9 +283,7 @@ void runStep() {
   followStep(u);
 }
 
-// ============================================================
 // Mode: tune (online hill-climb on kp/kd, best saved to EEPROM)
-// ============================================================
 void tuneStart() {
   tuneWindowStart = tNow;
   tuneCostAcc = 0; tuneCostN = 0; tuneZeroCross = 0; tuneLastE = 0;
@@ -394,9 +345,7 @@ void tuneStep() {
   tuneCostAcc = 0; tuneCostN = 0; tuneZeroCross = 0;
 }
 
-// ============================================================
 // Serial commands
-// ============================================================
 void handleSerial() {
   while (Serial.available()) {
     char cmd = Serial.read();
@@ -430,9 +379,7 @@ void handleSerial() {
   }
 }
 
-// ============================================================
 // Button (optional: short press = start run)
-// ============================================================
 void handleButton() {
   uint8_t s = digitalRead(PIN_BUTTON);
   if (s == LOW && btnState == HIGH) btnEdge = tNow;
@@ -444,9 +391,7 @@ void handleButton() {
   btnState = s;
 }
 
-// ============================================================
 // Debug
-// ============================================================
 void printStatus() {
   Serial.print(F("kp=")); Serial.print(g.kp, 4);
   Serial.print(F(" ki=")); Serial.print(g.ki, 5);
@@ -469,9 +414,7 @@ void printDebug() {
   Serial.println(lineLost() ? "LOST" : "ok");
 }
 
-// ============================================================
 // Main loop
-// ============================================================
 void loop() {
   tNow = millis();
   dtMs = (uint16_t)(tNow - tPrev);

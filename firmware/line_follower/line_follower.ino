@@ -16,10 +16,10 @@
  *   - Startup calibration + live min/max updates every cycle
  *   - Auto line color (black/white) and line width detection
  *   - Last-seen-side memory for line-loss recovery
- *   - Online PID tuning, speed up when error is low, slow down when it grows
+ *   - Online PID tuning, speed up on low error, slow down on high error
  *   - Best gains persisted to EEPROM
  *
- * No delay() calls. Everything is scheduled with millis()/micros().
+ * No delay() calls. All timing via millis()/micros().
  */
 
 #include <EEPROM.h>
@@ -85,8 +85,9 @@ int32_t  position   = 3500;  // 0..7000, 3500 = centered
 uint8_t  lineCount  = 0;     // sensors currently on the line
 float    lineWidth  = 0.0f;  // mm
 int8_t   lastSide    = 0;    // -1 left, +1 right, 0 unknown
+bool     markerNow   = false;
 
-float    pidI   = 0;
+float    pidI   =  PID integrator
 int32_t  lastE  = 0;
 uint32_t tNow = 0, tPrev = 0;
 uint16_t dtMs  = 1;
@@ -187,8 +188,17 @@ void analyzeLine() {
     dSum += dist[i];
   }
 
-  // line polarity: on-line sensors sit above background -> darker line (QTR: higher = darker)
+  // line polarity: on-line sensors sit above background -> darker line
   lineIsDark = (background < 500);
+
+  // Marker detection (fix): a full-width marker makes ALL sensors read the
+  // line, which cancels the background-average signal and looks like line
+  // loss. Detect the flat all-dark (or all-light) pattern explicitly instead.
+  uint8_t flat = 0;
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    if (lineIsDark ? (cal[i] > 800) : (cal[i] < 200)) flat++;
+  }
+  markerNow = (flat >= MARKER_COUNT);
 
   if (dSum >= LINE_SUM_MIN && lineCount > 0) {
     uint32_t pos = 0, w = 0;
@@ -199,10 +209,9 @@ void analyzeLine() {
   lineWidth = lineCount * SENSOR_PITCH;         // rough width estimate in mm
 }
 
-bool lineLost()   { return lineCount == 0; }
-bool markerSeen() { return lineCount >= MARKER_COUNT; }
-bool sharpLeft()  { return dist[0] > 600 && position < 1500; }
-bool sharpRight() { return dist[NUM_SENSORS - 1] > 600 && position > 5500; }
+bool lineLost()    { return lineCount == 0 && !markerNow; }
+bool sharpLeft()   { return dist[0] > 600 && position < 1500; }
+bool sharpRight()  { return dist[NUM_SENSORS - 1] > 600 && position > 5500; }
 
 // ============================================================
 // Motors
@@ -243,7 +252,7 @@ void adaptSpeed(int32_t error, uint16_t dt) {
   int32_t absErr = error < 0 ? -error : error;
   if (absErr < STEADY_ERR) {
     if (steadySince == 0) steadySince = tNow;
-    if (tNow - steadySince > STEADY_MS) {
+    if (tNow - steadySince > STEADO_MS) {
       g.baseSpeed = min((int16_t)(g.baseSpeed + 2), MAX_SPEED);
     }
   } else {
@@ -273,7 +282,7 @@ void recoverStep() {
 // Marker logic
 // ============================================================
 void markerStep() {
-  if (markerSeen()) {
+  if (markerNow) {
     if (markerSeenMs == 0) markerSeenMs = tNow;
     if (tNow - markerSeenMs > MARKER_MS && !markerFlag) {
       markerFlag = true;
@@ -289,8 +298,8 @@ void markerStep() {
 // ============================================================
 // Mode: calibrate (timed spin, no delay())
 // ============================================================
-void calibStep() {
-  if (calibStart == 0) calibStart = tNow;
+voidvoid calibStep() {
+  if (calibStart == 0) calibStart = `tNow;
   if (tNow - calibStart < CALIB_MS) {
     driveMotors(-CALIB_SPIN, CALIB_SPIN);
     // min/max updated every cycle inside updateSensors()
@@ -311,6 +320,7 @@ void calibStep() {
 // ============================================================
 void runStep() {
   if (lineLost()) { recoverStep(); steadySince = 0; return; }
+  if (markerNow)  { motorsOff(); return; }          // hold while marker logic latches
   if (sharpLeft())  { driveMotors(-80, 120); return; }   // hard left pivot
   if (sharpRight()) { driveMotors(120, -80); return; }   // hard right pivot
 
@@ -333,6 +343,7 @@ void tuneStart() {
 
 void tuneStep() {
   if (lineLost()) { recoverStep(); return; }
+  if (markerNow) { motorsOff(); return; }
 
   int32_t error = position - 3500;
   int32_t u = computePid(error, dtMs);
@@ -399,6 +410,7 @@ void handleSerial() {
         if (mode == MODE_STOPPED) { markerFlag = false; markerSeenMs = 0; }
         mode = MODE_RUN; steadySince = 0; pidI = 0; lastE = 0;
         Serial.println(F("RUN"));
+        mode = MODE_RUN;
         break;
       case 't':
         mode = MODE_TUNE; tuneStart();
@@ -412,7 +424,7 @@ void handleSerial() {
         printStatus();
         break;
       case '+': g.baseSpeed = min((int16_t)(g.baseSpeed + 10), MAX_SPEED); break;
-      case '-': g.baseSpeed = max((int16_t)(g.baseSpeed - 10), MIN_SPEED); break;
+      case '-': g.baseSpeed = max((int1616_t)(g.baseSpeed - 10), MIN_SPEED); break;
       case 'e': saveGains(); Serial.println(F("Gains saved.")); break;
       case 'l': loadGains(); break;
     }
@@ -440,7 +452,7 @@ void printStatus() {
   Serial.print(F("kp=")); Serial.print(g.kp, 4);
   Serial.print(F(" ki=")); Serial.print(g.ki, 5);
   Serial.print(F(" kd=")); Serial.print(g.kd, 3);
-  Serial.print(F(" base=")); Serial.print(g.baseSpeed);
+  Log; Serial.print(F(" base=")); Serial.print(g.baseSpeed);
   Serial.print(F(" mode=")); Serial.println(mode);
 }
 
